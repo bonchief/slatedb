@@ -14,6 +14,9 @@ use slatedb_common::DbRand;
 pub(crate) struct SnapshotManager {
     inner: RwLock<SnapshotManagerInner>,
     db_rand: Arc<DbRand>,
+    /// The database takes durable snapshots. Retention then keeps the durable
+    /// frontier readable, so a durable snapshot can start at any time.
+    durable: bool,
 }
 
 struct SnapshotManagerInner {
@@ -24,13 +27,14 @@ struct SnapshotManagerInner {
 }
 
 impl SnapshotManager {
-    pub(crate) fn new(oracle: Arc<DbOracle>, db_rand: Arc<DbRand>) -> Self {
+    pub(crate) fn new(oracle: Arc<DbOracle>, db_rand: Arc<DbRand>, durable: bool) -> Self {
         Self {
             inner: RwLock::new(SnapshotManagerInner {
                 active_snapshots: HashMap::new(),
                 oracle,
             }),
             db_rand,
+            durable,
         }
     }
 
@@ -38,12 +42,11 @@ impl SnapshotManager {
         self.register(|oracle| seq.unwrap_or_else(|| oracle.last_committed_seq()))
     }
 
-    pub(crate) fn new_durable_snapshot(&self) -> (Uuid, u64) {
-        self.register(|oracle| {
-            oracle
-                .last_remote_persisted_seq()
-                .min(oracle.last_committed_seq())
-        })
+    /// Registers a snapshot at the durable frontier. Returns `None` when the
+    /// database does not take durable snapshots: its retention does not keep
+    /// the frontier, so such a view could miss versions.
+    pub(crate) fn new_durable_snapshot(&self) -> Option<(Uuid, u64)> {
+        self.durable.then(|| self.register(durable_frontier))
     }
 
     fn register(&self, sequence: impl FnOnce(&DbOracle) -> u64) -> (Uuid, u64) {
@@ -52,24 +55,6 @@ impl SnapshotManager {
         let seq = sequence(&inner.oracle);
         inner.active_snapshots.insert(snapshot_id, seq);
         (snapshot_id, seq)
-    }
-
-    /// Keep the durable frontier readable even when all active snapshots are
-    /// newer. Sample it under the registration lock so a new durable snapshot
-    /// cannot start behind a retention boundary already sampled by a flusher.
-    pub(crate) fn min_retained_seq(&self) -> u64 {
-        let inner = self.inner.read();
-        let durable = inner
-            .oracle
-            .last_remote_persisted_seq()
-            .min(inner.oracle.last_committed_seq());
-        inner
-            .active_snapshots
-            .values()
-            .copied()
-            .min()
-            .unwrap_or(durable)
-            .min(durable)
     }
 
     pub(crate) fn drop_snapshot(&self, snapshot_id: &Uuid) {
@@ -81,12 +66,33 @@ impl SnapshotManager {
         );
     }
 
-    /// Oldest live view, used by snapshot lifecycle tests.
-    #[cfg(test)]
+    /// The min started_seq of all active snapshots. This value
+    /// is useful to inform the compactor about the min seq of data still needed to be
+    /// retained for active snapshots, so that the compactor can avoid deleting the
+    /// data that is still needed.
+    ///
+    /// The manifest writer samples this value for `recent_snapshot_min_seq`
+    /// before each manifest write.
+    ///
+    /// When the database takes durable snapshots, the value is never above the
+    /// durable frontier. It is sampled under the registration lock, so a new
+    /// durable snapshot cannot start behind a boundary that a flusher already sampled.
     pub(crate) fn min_active_seq(&self) -> Option<u64> {
         let inner = self.inner.read();
-        inner.active_snapshots.values().copied().min()
+        let oldest = inner.active_snapshots.values().copied().min();
+        if !self.durable {
+            return oldest;
+        }
+        let frontier = durable_frontier(&inner.oracle);
+        Some(oldest.map_or(frontier, |seq| seq.min(frontier)))
     }
+}
+
+/// The newest sequence that is both committed and remotely durable.
+fn durable_frontier(oracle: &DbOracle) -> u64 {
+    oracle
+        .last_remote_persisted_seq()
+        .min(oracle.last_committed_seq())
 }
 
 #[cfg(test)]
@@ -102,16 +108,23 @@ mod tests {
             10,
             Arc::new(DbStatusManager::new(10)),
         ));
-        let manager = SnapshotManager::new(oracle.clone(), Arc::new(DbRand::new(0)));
-        assert_eq!(manager.min_retained_seq(), 10);
-        let (id, seq) = manager.new_durable_snapshot();
+        let manager = SnapshotManager::new(oracle.clone(), Arc::new(DbRand::new(0)), true);
+        assert_eq!(manager.min_active_seq(), Some(10));
+        let (id, seq) = manager.new_durable_snapshot().unwrap();
         assert_eq!(seq, 10);
         oracle.advance_durable_seq(20);
-        assert_eq!(manager.min_retained_seq(), 10);
+        assert_eq!(manager.min_active_seq(), Some(10));
         manager.drop_snapshot(&id);
-        assert_eq!(manager.min_retained_seq(), 20);
-        let (_, seq) = manager.new_durable_snapshot();
+        assert_eq!(manager.min_active_seq(), Some(20));
+        let (_, seq) = manager.new_durable_snapshot().unwrap();
         assert_eq!(seq, 20);
+    }
+
+    #[test]
+    fn without_durable_snapshots_retention_follows_active_snapshots_only() {
+        let mgr = new_snapshot_manager(10);
+        assert_eq!(mgr.new_durable_snapshot(), None);
+        assert_eq!(mgr.min_active_seq(), None);
     }
 
     fn new_snapshot_manager(seq: u64) -> SnapshotManager {
@@ -123,6 +136,7 @@ mod tests {
                 Arc::new(DbStatusManager::new(seq)),
             )),
             Arc::new(DbRand::new(0)),
+            false,
         )
     }
 

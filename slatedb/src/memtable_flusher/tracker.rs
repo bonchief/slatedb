@@ -684,6 +684,7 @@ mod tests {
                 None,
                 Arc::new(status_manager),
                 segment_extractor,
+                false,
             )
             .await
             .unwrap(),

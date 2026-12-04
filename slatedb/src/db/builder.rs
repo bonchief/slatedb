@@ -199,6 +199,7 @@ pub struct DbBuilder<P: Into<Path>> {
     segment_extractor: Option<Arc<dyn crate::prefix_extractor::PrefixExtractor>>,
     wal_writer_init: Option<Box<dyn wal::WriterInit>>,
     epoch_claim: EpochClaim,
+    durable_snapshots: bool,
 }
 
 impl<P: Into<Path>> DbBuilder<P> {
@@ -232,7 +233,19 @@ impl<P: Into<Path>> DbBuilder<P> {
             segment_extractor: None,
             wal_writer_init: None,
             epoch_claim: EpochClaim::default(),
+            durable_snapshots: false,
         }
+    }
+
+    /// Lets the database take [`crate::Db::durable_snapshot`] views.
+    ///
+    /// Flushes and compactions then keep every version at or below the durable frontier,
+    /// so a durable snapshot can start at any time. Without this option, they can drop a
+    /// version that a newer version in the same memtable shadows before that version is
+    /// durable, and `durable_snapshot` returns an error.
+    pub fn with_durable_snapshots(mut self) -> Self {
+        self.durable_snapshots = true;
+        self
     }
 
     /// Sets how the writer claims its epoch when it opens the database.
@@ -725,6 +738,7 @@ impl<P: Into<Path>> DbBuilder<P> {
                 self.merge_operator.clone(),
                 status_manager,
                 self.segment_extractor.clone(),
+                self.durable_snapshots,
             )
             .await?,
         );

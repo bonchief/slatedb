@@ -134,6 +134,7 @@ impl DbInner {
         merge_operator: Option<MergeOperatorType>,
         status_manager: Arc<DbStatusManager>,
         segment_extractor: Option<Arc<dyn PrefixExtractor>>,
+        durable_snapshots: bool,
     ) -> Result<Self, SlateDBError> {
         // both last_seq and last_committed_seq will be updated after WAL replay.
         let last_l0_seq = manifest.value.core.last_l0_seq;
@@ -171,7 +172,11 @@ impl DbInner {
         );
 
         let txn_manager = Arc::new(TransactionManager::new(oracle.clone(), rand.clone()));
-        let snapshot_manager = Arc::new(SnapshotManager::new(oracle.clone(), rand.clone()));
+        let snapshot_manager = Arc::new(SnapshotManager::new(
+            oracle.clone(),
+            rand.clone(),
+            durable_snapshots,
+        ));
         let wal_observer = DbWalObserver::new(wal_observer, oracle.clone(), status_manager.clone());
 
         let db_inner = Self {
@@ -769,9 +774,16 @@ impl Db {
     /// Capture a fixed remotely durable view without flushing or waiting for
     /// pending writes. Later durability advancement cannot change this view.
     /// Snapshot registration retains its versions through flushing and compaction.
+    ///
+    /// The database must be opened with [`crate::DbBuilder::with_durable_snapshots`].
+    /// Otherwise this returns an invalid error.
     pub fn durable_snapshot(&self) -> Result<Arc<DbSnapshot>, crate::Error> {
         self.inner.check_closed()?;
-        Ok(DbSnapshot::new_durable(self.inner.clone()))
+        DbSnapshot::new_durable(self.inner.clone()).ok_or_else(|| {
+            crate::Error::invalid(
+                "durable snapshots need DbBuilder::with_durable_snapshots".to_string(),
+            )
+        })
     }
 
     /// Get a value from the database with default read options.
@@ -2263,6 +2275,7 @@ mod tests {
         };
         let db = Db::builder("durable-snapshot", store)
             .with_settings(settings)
+            .with_durable_snapshots()
             .build()
             .await
             .unwrap();
@@ -2304,6 +2317,17 @@ mod tests {
         drop(rows);
         drop(view);
         drop(latest);
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn durable_snapshot_needs_the_builder_option() {
+        let db = Db::builder("durable-snapshot-off", Arc::new(InMemory::new()))
+            .build()
+            .await
+            .unwrap();
+        let err = db.durable_snapshot().err().unwrap();
+        assert_eq!(err.kind(), crate::ErrorKind::Invalid);
         db.close().await.unwrap();
     }
     use crate::block_cache_policy::BlockCachePolicy;
